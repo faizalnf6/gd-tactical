@@ -2,6 +2,8 @@
 
 <img src="https://i.ibb.co.com/HpqpW3cb/44afc30a-4a63-40ed-9dac-efce2b9b35e4.webp" alt="44afc30a 4a63 40ed 9dac efce2b9b35e4" border="0">
 
+nb : untested run code.
+
 This is a re-upload of my old chess engine, modified from the original Kojiro Chess Engine.
 
 ## Grob and Deal Lab Objective

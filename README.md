@@ -32,6 +32,7 @@ git clone https://github.com/your-username/gd-tactical-chess-bot.git
 cd gd-tactical-chess-bot
 cmake -S .. -B mingw -G "MinGW Makefiles"
 mingw32-make -C mingw
+```
 
 ## License
 

@@ -101,6 +101,6 @@ void clear_tt() {
 	}
 }
 
-} // namespcae TT
+} // namespace TT
 
 } // namespace Kojiro

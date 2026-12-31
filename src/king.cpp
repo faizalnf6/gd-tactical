@@ -1,107 +1,274 @@
-#pragma once
-#include <cstdint>
-#include <array>
-#include <string>
+#include "king.h"
+#include <algorithm>
+#include <cmath>
 
 namespace Kojiro {
 
-// ---------- Bitboard helpers (assumed from your core) ----------
-inline void set_bit(uint64_t& bb, int sq)  { bb |=  (1ull << sq); }
-inline void clear_bit(uint64_t& bb, int sq){ bb &= ~(1ull << sq); }
-inline bool test_bit(uint64_t bb, int sq)  { return (bb >> sq) & 1ull; }
+// Assumed globals from your board file:
+// const uint64_t not_A_file = 0xFEFEFEFEFEFEFEFEull;
+// const uint64_t not_H_file = 0x7F7F7F7F7F7F7F7Full;
 
-extern const uint64_t not_A_file;
-extern const uint64_t not_H_file;
+uint64_t king_attacks[64];
 
-// ---------- Behavior / tactical enums ----------
-enum class KingBehavior : uint8_t {
-    Balanced = 0,
-    Aggressive,   // prefers closing distance to enemy king / threats
-    Defensive,    // prefers retreating toward own back rank & castled squares
-    Cautious,     // avoids squares adjacent to enemy attacks
-    Flanking      // prefers lateral movement (files) over vertical
-};
+// =====================================================================
+// 1. Pure geometry — behavior-free attack masks (your original code)
+// =====================================================================
+uint64_t King::mask_king_attacks(int sq) {
+    uint64_t attacks = 0ull;
+    uint64_t mask_bitboard = 0ull;
 
-struct TacticalData {
-    uint64_t enemy_attacks   = 0;   // squares attacked by enemy pieces
-    uint64_t enemy_king_bb   = 0;   // enemy king square
-    uint64_t friendly_king_bb= 0;   // own king square (origin)
-    uint64_t own_pawns       = 0;
-    uint64_t enemy_pawns     = 0;
-    uint64_t occupancy       = 0;   // all pieces (for path blocking)
-    int      enemy_piece_count = 0;
-    int      friendly_piece_count = 0;
-    int      material_balance = 0;  // >0 means we are ahead
-};
+    set_bit(attacks, sq);
 
-struct HealthData {
-    int hp         = 100;  // 0..100
-    int max_hp     = 100;
-    int damage_taken = 0;  // cumulative
-    bool in_check  = false;
+    mask_bitboard |= (attacks << 1)  & not_A_file;   // right
+    mask_bitboard |= (attacks >> 1)  & not_H_file;   // left
+    mask_bitboard |= (attacks << 8);                 // down
+    mask_bitboard |= (attacks >> 8);                 // up
+    mask_bitboard |= (attacks >> 7)  & not_A_file;   // right up
+    mask_bitboard |= (attacks << 9)  & not_A_file;   // right down
+    mask_bitboard |= (attacks >> 9)  & not_H_file;   // left up
+    mask_bitboard |= (attacks << 7)  & not_H_file;   // left down
 
-    float ratio() const {
-        return max_hp > 0 ? static_cast<float>(hp) / max_hp : 0.f;
+    return mask_bitboard;
+}
+
+void King::init_king_attacks() {
+    for (int sq = 0; sq < 64; ++sq)
+        king_attacks[sq] = mask_king_attacks(sq);
+}
+
+// =====================================================================
+// 2. King class construction
+// =====================================================================
+King::King(int square, KingBehavior behavior)
+    : square_(square), behavior_(behavior) {
+    tactical_.friendly_king_bb = 1ull << square;
+}
+
+uint64_t King::raw_attacks() const {
+    return king_attacks[square_];
+}
+
+// =====================================================================
+// 3. Behavior pieces — filter the raw attack mask per tactical role
+// =====================================================================
+
+// Aggressive: keep squares that reduce distance to the enemy king
+// (or that rank high when we're ahead in material / health).
+uint64_t King::filter_aggressive(uint64_t attacks) const {
+    if (tactical_.enemy_king_bb == 0) return attacks; // no target
+
+    int enemy_sq = __builtin_ctzll(tactical_.enemy_king_bb);
+    int ex = enemy_sq % 8, ey = enemy_sq / 8;
+
+    uint64_t kept = attacks;
+    uint64_t it = attacks;
+    while (it) {
+        int s = __builtin_ctzll(it);
+        it &= it - 1;
+        int sx = s % 8, sy = s / 8;
+
+        int cur_dist = std::abs((square_ % 8) - ex) + std::abs((square_ / 8) - ey);
+        int new_dist = std::abs(sx - ex) + std::abs(sy - ey);
+
+        // Drop squares that increase distance unless we're low on health.
+        if (new_dist > cur_dist && health_.ratio() > 0.4f)
+            clear_bit(kept, s);
     }
-};
+    return kept;
+}
 
-// ---------- King class ----------
-class King {
-public:
-    explicit King(int square = 4,
-                  KingBehavior behavior = KingBehavior::Balanced);
+// Defensive: pull toward our own back rank and away from enemy attacks.
+uint64_t King::filter_defensive(uint64_t attacks) const {
+    uint64_t kept = attacks;
+    uint64_t it = attacks;
+    while (it) {
+        int s = __builtin_ctzll(it);
+        it &= it - 1;
 
-    // Core geometry
-    static uint64_t mask_king_attacks(int sq);
-    static void     init_king_attacks();
+        int rank = s / 8;
+        // Prefer back-rank (rank 0/7 depending on side) — heuristic: closer to
+        // friendly king origin is safer.
+        int cur_rank = square_ / 8;
+        bool retreating = (std::abs(rank - cur_rank) == 0); // lateral only kept
+        if (!retreating && health_.ratio() < 0.5f)
+            clear_bit(kept, s);
+    }
+    return kept;
+}
 
-    // Behavior / data accessors
-    void set_behavior(KingBehavior b) { behavior_ = b; }
-    KingBehavior behavior() const     { return behavior_; }
+// Cautious: never step onto or next to an enemy-attacked square.
+uint64_t King::filter_cautious(uint64_t attacks) const {
+    uint64_t danger = tactical_.enemy_attacks;
+    // Expand danger by 1 ring (king adjacency).
+    uint64_t ring = 0;
+    uint64_t it = danger;
+    while (it) {
+        int s = __builtin_ctzll(it);
+        it &= it - 1;
+        ring |= king_attacks[s];
+    }
+    return attacks & ~ring;
+}
 
-    HealthData&  health()   { return health_; }
-    const HealthData& health() const { return health_; }
+// Flanking: prefer lateral (same rank) moves; drop pure vertical moves when
+// health is good and we want to create space.
+uint64_t King::filter_flanking(uint64_t attacks) const {
+    uint64_t kept = attacks;
+    uint64_t it = attacks;
+    int cur_rank = square_ / 8;
+    while (it) {
+        int s = __builtin_ctzll(it);
+        it &= it - 1;
+        if (s / 8 != cur_rank && health_.ratio() > 0.6f)
+            clear_bit(kept, s);
+    }
+    return kept;
+}
 
-    TacticalData& tactical() { return tactical_; }
-    const TacticalData& tactical() const { return tactical_; }
+// =====================================================================
+// 4. Health modulation
+// =====================================================================
+uint64_t King::apply_health_modulation(uint64_t attacks) const {
+    float r = health_.ratio();
 
-    int  square() const { return square_; }
-    void set_square(int sq) { square_ = sq; }
+    // Low health → drop any square adjacent to enemy attacks (survival first).
+    if (r < 0.35f)
+        return filter_cautious(attacks);
 
-    /// Raw attack mask from the current square (ignores behavior).
-    uint64_t raw_attacks() const;
+    // Medium health → drop squares occupied by our own pieces (already in
+    // tactical filter, but harmless here).
+    if (r < 0.6f) {
+        uint64_t own_blockers = tactical_.own_pawns |
+                                tactical_.friendly_king_bb;
+        return attacks & ~own_blockers;
+    }
 
-    /// Mask filtered by occupancy + behavior + health + tactical context.
-    /// This is what game logic should actually use to move the king.
-    uint64_t legal_attacks() const;
+    // Healthy → no additional filtering.
+    return attacks;
+}
 
-    /// Pick the "best" destination square according to behavior/health/tactics.
-    /// Returns -1 if no move is available.
-    int choose_move_square() const;
+// =====================================================================
+// 5. Tactical filter (occupancy + check handling)
+// =====================================================================
+uint64_t King::apply_tactical_filter(uint64_t attacks) const {
+    // Remove squares occupied by friendly pieces (cannot capture own).
+    uint64_t friendly = tactical_.own_pawns | tactical_.friendly_king_bb;
+    attacks &= ~friendly;
 
-    /// Apply damage — updates health and may flip behavior automatically.
-    void apply_damage(int amount);
+    // If in check, we must escape check: keep only squares NOT under enemy
+    // attack. (Simplified; full check-escape also allows blocking/capturing.)
+    if (health_.in_check)
+        attacks &= ~tactical_.enemy_attacks;
 
-private:
-    int          square_;
-    KingBehavior behavior_;
-    HealthData   health_;
-    TacticalData tactical_;
+    return attacks;
+}
 
-    // Behavior-specific scoring for a candidate destination square.
-    int score_square(int dest) const;
+// =====================================================================
+// 6. Legal attack mask — full pipeline
+// =====================================================================
+uint64_t King::legal_attacks() const {
+    uint64_t attacks = raw_attacks();
 
-    // Behavior-specific attack mask modifiers.
-    uint64_t filter_aggressive(uint64_t attacks) const;
-    uint64_t filter_defensive (uint64_t attacks) const;
-    uint64_t filter_cautious  (uint64_t attacks) const;
-    uint64_t filter_flanking  (uint64_t attacks) const;
+    // 1) Tactical safety first (never ignore occupancy / check).
+    attacks = apply_tactical_filter(attacks);
 
-    // Health-driven modulation.
-    uint64_t apply_health_modulation(uint64_t attacks) const;
+    // 2) Behavior shaping.
+    switch (behavior_) {
+        case KingBehavior::Aggressive: attacks = filter_aggressive(attacks); break;
+        case KingBehavior::Defensive:  attacks = filter_defensive(attacks);  break;
+        case KingBehavior::Cautious:   attacks = filter_cautious(attacks);   break;
+        case KingBehavior::Flanking:   attacks = filter_flanking(attacks);   break;
+        case KingBehavior::Balanced:   /* no extra filter */                 break;
+    }
 
-    // Tactical filtering (blocking, check avoidance).
-    uint64_t apply_tactical_filter(uint64_t attacks) const;
-};
+    // 3) Health modulation on top of behavior.
+    attacks = apply_health_modulation(attacks);
+
+    return attacks;
+}
+
+// =====================================================================
+// 7. Move selection — pick best-scoring destination
+// =====================================================================
+int King::score_square(int dest) const {
+    int score = 0;
+    int sx = dest % 8, sy = dest / 8;
+
+    // Safety: penalize proximity to enemy attacks
+    if (test_bit(tactical_.enemy_attacks, dest)) score -= 50;
+    score += 5 * (1 - (__builtin_popcountll(
+        tactical_.enemy_attacks & king_attacks[dest]) / 8)); // fewer adjacent threats = better
+
+    // Behavior-driven scoring
+    switch (behavior_) {
+        case KingBehavior::Aggressive: {
+            if (tactical_.enemy_king_bb) {
+                int es = __builtin_ctzll(tactical_.enemy_king_bb);
+                int d  = std::abs(sx - es % 8) + std::abs(sy - es / 8);
+                score += 20 - 3 * d;
+            }
+            score += tactical_.material_balance > 0 ? 10 : -5;
+            break;
+        }
+        case KingBehavior::Defensive: {
+            // closer to own edge rank is safer
+            int edge = std::min(sy, 7 - sy);
+            score += 10 * (1 - edge / 4);
+            score += (int)(health_.ratio() * 10);
+            break;
+        }
+        case KingBehavior::Cautious: {
+            score += 15; // already filtered — reward staying safe
+            break;
+        }
+        case KingBehavior::Flanking: {
+            score += (sy == square_ / 8) ? 10 : 0; // lateral preference
+            break;
+        }
+        case KingBehavior::Balanced: {
+            score += test_bit(tactical_.own_pawns, dest) ? -20 : 0;
+            score += 2; // slight positive default
+            break;
+        }
+    }
+
+    // Health-driven: when hurt, reward distance from enemy king
+    if (health_.ratio() < 0.4f && tactical_.enemy_king_bb) {
+        int es = __builtin_ctzll(tactical_.enemy_king_bb);
+        int d  = std::abs(sx - es % 8) + std::abs(sy - es / 8);
+        score += 2 * d;
+    }
+
+    return score;
+}
+
+int King::choose_move_square() const {
+    uint64_t legal = legal_attacks();
+    if (!legal) return -1;
+
+    int best = -1, best_score = -1000000;
+    uint64_t it = legal;
+    while (it) {
+        int s = __builtin_ctzll(it);
+        it &= it - 1;
+        int sc = score_square(s);
+        if (sc > best_score) { best_score = sc; best = s; }
+    }
+    return best;
+}
+
+// =====================================================================
+// 8. Health integration
+// =====================================================================
+void King::apply_damage(int amount) {
+    health_.hp = std::max(0, health_.hp - amount);
+    health_.damage_taken += amount;
+
+    // Auto-shift behavior based on health (only if not explicitly overridden
+    // — here we treat explicit set_behavior as "current intent" and only
+    // escalate to Cautious when critically hurt).
+    if (health_.ratio() < 0.25f && behavior_ != KingBehavior::Cautious)
+        behavior_ = KingBehavior::Cautious;
+}
 
 } // namespace Kojiro

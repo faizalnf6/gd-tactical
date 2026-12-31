@@ -1,4 +1,4 @@
-# Remote Code Review - GD-Tactical Chess Bot
+# Remote Code Review GD-Tactical Chess Bot
 
 This is a re-upload of my old chess engine, modified from the original Kojiro Chess Engine.
 

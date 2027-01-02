@@ -12,6 +12,10 @@ inline bool test_bit(uint64_t bb, int sq)  { return (bb >> sq) & 1ull; }
 
 extern const uint64_t not_A_file;
 extern const uint64_t not_H_file;
+extern uint64_t king_attacks[64];
+
+uint64_t mask_king_attacks(int sq);
+void init_king_attacks();
 
 // ---------- Behavior / tactical enums ----------
 enum class KingBehavior : uint8_t {
@@ -66,7 +70,10 @@ public:
     const TacticalData& tactical() const { return tactical_; }
 
     int  square() const { return square_; }
-    void set_square(int sq) { square_ = sq; }
+    void set_square(int sq) {
+        square_ = (sq >= 0 && sq < 64) ? sq : 0;
+        tactical_.friendly_king_bb = 1ull << square_;
+    }
 
     /// Raw attack mask from the current square (ignores behavior).
     uint64_t raw_attacks() const;

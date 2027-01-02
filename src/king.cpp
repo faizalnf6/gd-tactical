@@ -10,25 +10,38 @@ namespace Kojiro {
 
 uint64_t king_attacks[64];
 
+uint64_t mask_king_attacks(int sq) {
+    return King::mask_king_attacks(sq);
+}
+
+void init_king_attacks() {
+    King::init_king_attacks();
+}
+
 // =====================================================================
 // 1. Pure geometry — behavior-free attack masks (your original code)
 // =====================================================================
 uint64_t King::mask_king_attacks(int sq) {
-    uint64_t attacks = 0ull;
-    uint64_t mask_bitboard = 0ull;
+    if (sq < 0 || sq >= 64)
+        return 0;
 
-    set_bit(attacks, sq);
+    uint64_t attacks = 0;
+    int file = sq & 7;
+    int rank = sq >> 3;
 
-    mask_bitboard |= (attacks << 1)  & not_A_file;   // right
-    mask_bitboard |= (attacks >> 1)  & not_H_file;   // left
-    mask_bitboard |= (attacks << 8);                 // down
-    mask_bitboard |= (attacks >> 8);                 // up
-    mask_bitboard |= (attacks >> 7)  & not_A_file;   // right up
-    mask_bitboard |= (attacks << 9)  & not_A_file;   // right down
-    mask_bitboard |= (attacks >> 9)  & not_H_file;   // left up
-    mask_bitboard |= (attacks << 7)  & not_H_file;   // left down
+    for (int dr = -1; dr <= 1; ++dr) {
+        for (int df = -1; df <= 1; ++df) {
+            if (dr == 0 && df == 0)
+                continue;
 
-    return mask_bitboard;
+            int new_file = file + df;
+            int new_rank = rank + dr;
+            if (new_file >= 0 && new_file < 8 &&
+                new_rank >= 0 && new_rank < 8)
+                set_bit(attacks, new_rank * 8 + new_file);
+        }
+    }
+    return attacks;
 }
 
 void King::init_king_attacks() {
@@ -41,11 +54,13 @@ void King::init_king_attacks() {
 // =====================================================================
 King::King(int square, KingBehavior behavior)
     : square_(square), behavior_(behavior) {
-    tactical_.friendly_king_bb = 1ull << square;
+    if (square_ < 0 || square_ >= 64)
+        square_ = 0;
+    tactical_.friendly_king_bb = 1ull << square_;
 }
 
 uint64_t King::raw_attacks() const {
-    return king_attacks[square_];
+    return mask_king_attacks(square_);
 }
 
 // =====================================================================
@@ -85,12 +100,15 @@ uint64_t King::filter_defensive(uint64_t attacks) const {
         int s = __builtin_ctzll(it);
         it &= it - 1;
 
+        int origin = tactical_.friendly_king_bb
+            ? __builtin_ctzll(tactical_.friendly_king_bb)
+            : square_;
+        int origin_rank = origin / 8;
         int rank = s / 8;
-        // Prefer back-rank (rank 0/7 depending on side) — heuristic: closer to
-        // friendly king origin is safer.
         int cur_rank = square_ / 8;
-        bool retreating = (std::abs(rank - cur_rank) == 0); // lateral only kept
-        if (!retreating && health_.ratio() < 0.5f)
+        bool moving_away_from_origin =
+            std::abs(rank - origin_rank) > std::abs(cur_rank - origin_rank);
+        if (moving_away_from_origin && health_.ratio() < 0.5f)
             clear_bit(kept, s);
     }
     return kept;
@@ -155,10 +173,9 @@ uint64_t King::apply_tactical_filter(uint64_t attacks) const {
     uint64_t friendly = tactical_.own_pawns | tactical_.friendly_king_bb;
     attacks &= ~friendly;
 
-    // If in check, we must escape check: keep only squares NOT under enemy
-    // attack. (Simplified; full check-escape also allows blocking/capturing.)
-    if (health_.in_check)
-        attacks &= ~tactical_.enemy_attacks;
+    // A king may never move onto an enemy-attacked square, including while
+    // escaping check.
+    attacks &= ~tactical_.enemy_attacks;
 
     return attacks;
 }
@@ -261,6 +278,9 @@ int King::choose_move_square() const {
 // 8. Health integration
 // =====================================================================
 void King::apply_damage(int amount) {
+    if (amount <= 0)
+        return;
+
     health_.hp = std::max(0, health_.hp - amount);
     health_.damage_taken += amount;
 
